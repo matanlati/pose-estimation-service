@@ -32,6 +32,13 @@ def download_video(url: str) -> str:
     return tmp.name
 
 
+def save_upload(data: bytes) -> str:
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+    tmp.write(data)
+    tmp.close()
+    return tmp.name
+
+
 def _output_path(exercise_type: str, output_filename: Optional[str]) -> str:
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     if output_filename:
@@ -40,64 +47,51 @@ def _output_path(exercise_type: str, output_filename: Optional[str]) -> str:
     return os.path.join(OUTPUT_DIR, f"{exercise_type}_{ts}.mp4")
 
 
-def process_video(
-    video_url: str,
-    exercise_type: str,
-    side: str = "left",
-    output_filename: Optional[str] = None,
-) -> ProcessingResult:
-    exercise: BaseExercise = get_exercise(exercise_type, side)
+def _run_pipeline(
+    video_path: str,
+    exercise: BaseExercise,
+    out_path: str,
+) -> None:
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open video file")
+
+    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(out_path, fourcc, fps, (width, height))
     model_path = pose_detector.ensure_model()
-    out_path = _output_path(exercise_type, output_filename)
-    video_path = None
 
-    try:
-        video_path = download_video(video_url)
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            raise RuntimeError("Could not open video file")
+    with pose_detector.create_landmarker(model_path) as landmarker:
+        frame_idx = 0
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            timestamp_ms = int((frame_idx / fps) * 1000)
+            landmarks = pose_detector.detect(landmarker, rgb, timestamp_ms)
 
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(out_path, fourcc, fps, (width, height))
+            if landmarks is not None:
+                frame = overlay_renderer.draw_skeleton(frame, landmarks)
+                result = exercise.analyze_frame(landmarks)
+                frame = overlay_renderer.draw_metrics(frame, result)
 
-        with pose_detector.create_landmarker(model_path) as landmarker:
-            frame_idx = 0
-            while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    break
+            writer.write(frame)
+            frame_idx += 1
 
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                timestamp_ms = int((frame_idx / fps) * 1000)
-                landmarks = pose_detector.detect(landmarker, rgb, timestamp_ms)
+    cap.release()
+    writer.release()
 
-                if landmarks is not None:
-                    frame = overlay_renderer.draw_skeleton(frame, landmarks)
-                    result = exercise.analyze_frame(landmarks)
-                    frame = overlay_renderer.draw_metrics(frame, result)
 
-                writer.write(frame)
-                frame_idx += 1
-
-        cap.release()
-        writer.release()
-
-    finally:
-        if video_path:
-            try:
-                os.unlink(video_path)
-            except OSError:
-                pass
-
+def _build_result(exercise: BaseExercise, out_path: str) -> ProcessingResult:
     avg_quality = (
         sum(exercise.all_qualities) / len(exercise.all_qualities)
         if exercise.all_qualities else 0.0
     )
-
     overall_feedback = []
     if exercise.rep_count == 0:
         overall_feedback.append("No reps detected. Ensure full range of motion.")
@@ -114,3 +108,45 @@ def process_video(
         average_quality=round(avg_quality, 2),
         overall_feedback=overall_feedback,
     )
+
+
+def process_video(
+    video_url: str,
+    exercise_type: str,
+    side: str = "left",
+    output_filename: Optional[str] = None,
+) -> ProcessingResult:
+    exercise = get_exercise(exercise_type, side)
+    out_path = _output_path(exercise_type, output_filename)
+    video_path = None
+    try:
+        video_path = download_video(video_url)
+        _run_pipeline(video_path, exercise, out_path)
+    finally:
+        if video_path:
+            try:
+                os.unlink(video_path)
+            except OSError:
+                pass
+    return _build_result(exercise, out_path)
+
+
+def process_upload(
+    file_data: bytes,
+    exercise_type: str,
+    side: str = "left",
+    output_filename: Optional[str] = None,
+) -> ProcessingResult:
+    exercise = get_exercise(exercise_type, side)
+    out_path = _output_path(exercise_type, output_filename)
+    video_path = None
+    try:
+        video_path = save_upload(file_data)
+        _run_pipeline(video_path, exercise, out_path)
+    finally:
+        if video_path:
+            try:
+                os.unlink(video_path)
+            except OSError:
+                pass
+    return _build_result(exercise, out_path)
