@@ -12,6 +12,6 @@ class VideoRequest(BaseModel):
 class AnalysisResponse(BaseModel):
     total_reps: int
     average_quality: float
-    output_video_path: str
+    output_video_url: str
     overall_feedback: List[str]
     success: bool
